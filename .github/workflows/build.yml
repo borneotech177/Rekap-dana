@@ -1,0 +1,96 @@
+name: Ekstrak dan Build APK
+
+# Satu workflow:
+# 1. Jika ada file .zip di folder upload/, isinya diekstrak ke root repo lalu zip dihapus.
+# 2. Aplikasi dibangun jadi APK (Capacitor) dan dipublikasikan di Releases (tag "latest").
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'upload/*.zip'
+      - 'www/**'
+      - 'assets/**'
+      - 'capacitor.config.json'
+      - 'package.json'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ekstrak zip di upload/ (jika ada)
+        run: |
+          shopt -s nullglob
+          zips=(upload/*.zip)
+          [ ${#zips[@]} -eq 0 ] && { echo "Tidak ada zip, lanjut build."; exit 0; }
+          for z in "${zips[@]}"; do
+            echo "Ekstrak $z"
+            tmp=$(mktemp -d)
+            unzip -q -o "$z" -d "$tmp"
+            rm -rf "$tmp/__MACOSX"
+            n=$(ls -A "$tmp" | wc -l)
+            first=$(ls -A "$tmp" | head -n1)
+            if [ "$n" -eq 1 ] && [ -d "$tmp/$first" ]; then src="$tmp/$first"; else src="$tmp"; fi
+            cp -a "$src"/. .
+            git rm -q -f "$z"
+          done
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git diff --cached --quiet || git commit -m "Ekstrak zip dari upload/"
+          git push origin HEAD:${{ github.ref_name }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Platform Android dan ikon
+        run: |
+          [ -d android ] || npx cap add android
+          [ -d assets ] && npx capacitor-assets generate --android || true
+          npx cap sync android
+
+      - name: Pakai keystore debug tetap (agar APK bisa di-update)
+        run: |
+          if [ -f ci/debug.keystore ]; then
+            mkdir -p ~/.android
+            cp ci/debug.keystore ~/.android/debug.keystore
+          fi
+
+      - name: Build APK (debug)
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Upload APK (artifact)
+        uses: actions/upload-artifact@v4
+        with:
+          name: rekap-dana-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Rilis APK di Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp android/app/build/outputs/apk/debug/app-debug.apk RekapDana.apk
+          gh release delete latest -y --cleanup-tag || true
+          gh release create latest RekapDana.apk --title "Rekap Dana (build terbaru)" --notes "APK dari commit ${{ github.sha }}" --target "${{ github.sha }}"
+          
