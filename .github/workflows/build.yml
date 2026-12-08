@@ -1,12 +1,14 @@
 name: Ekstrak dan Build APK
 
 # Satu workflow:
-# 1. Jika ada file .zip di folder upload/, isinya diekstrak ke root repo lalu zip dihapus.
-# 2. Aplikasi dibangun jadi APK (Capacitor) dan dipublikasikan di Releases (tag "latest").
+# 1. Jika ada file .zip di root repo atau folder upload/, isinya diekstrak ke repo lalu zip dihapus.
+#    (Folder .github di dalam zip diabaikan, workflow ini diedit manual.)
+# 2. Jika proyek sudah ada, aplikasi dibangun jadi APK dan dipublikasikan di Releases (tag "latest").
 on:
   push:
     branches: [main]
     paths:
+      - '*.zip'
       - 'upload/*.zip'
       - 'www/**'
       - 'assets/**'
@@ -27,11 +29,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Ekstrak zip di upload/ (jika ada)
+      - name: Ekstrak zip (root repo atau upload/)
         run: |
           shopt -s nullglob
-          zips=(upload/*.zip)
-          [ ${#zips[@]} -eq 0 ] && { echo "Tidak ada zip, lanjut build."; exit 0; }
+          zips=(upload/*.zip *.zip)
+          if [ ${#zips[@]} -eq 0 ]; then echo "Tidak ada zip."; exit 0; fi
           for z in "${zips[@]}"; do
             echo "Ekstrak $z"
             tmp=$(mktemp -d)
@@ -40,34 +42,50 @@ jobs:
             n=$(ls -A "$tmp" | wc -l)
             first=$(ls -A "$tmp" | head -n1)
             if [ "$n" -eq 1 ] && [ -d "$tmp/$first" ]; then src="$tmp/$first"; else src="$tmp"; fi
+            rm -rf "$src/.github"
             cp -a "$src"/. .
             git rm -q -f "$z"
           done
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
-          git diff --cached --quiet || git commit -m "Ekstrak zip dari upload/"
+          git diff --cached --quiet || git commit -m "Ekstrak zip"
           git push origin HEAD:${{ github.ref_name }}
 
+      - name: Cek proyek
+        id: chk
+        run: |
+          if [ -f package.json ] && [ -d www ]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Proyek belum ada di repo. Upload rekap-dana.zip ke root repo atau folder upload/, lalu commit."
+          fi
+
       - uses: actions/setup-node@v4
+        if: steps.chk.outputs.ok == 'true'
         with:
           node-version: 20
 
       - uses: actions/setup-java@v4
+        if: steps.chk.outputs.ok == 'true'
         with:
           distribution: temurin
           java-version: 17
 
       - name: Install dependencies
+        if: steps.chk.outputs.ok == 'true'
         run: npm install
 
       - name: Platform Android dan ikon
+        if: steps.chk.outputs.ok == 'true'
         run: |
           [ -d android ] || npx cap add android
           [ -d assets ] && npx capacitor-assets generate --android || true
           npx cap sync android
 
       - name: Pakai keystore debug tetap (agar APK bisa di-update)
+        if: steps.chk.outputs.ok == 'true'
         run: |
           if [ -f ci/debug.keystore ]; then
             mkdir -p ~/.android
@@ -75,22 +93,24 @@ jobs:
           fi
 
       - name: Build APK (debug)
+        if: steps.chk.outputs.ok == 'true'
         working-directory: android
         run: |
           chmod +x gradlew
           ./gradlew assembleDebug --no-daemon
 
       - name: Upload APK (artifact)
+        if: steps.chk.outputs.ok == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: rekap-dana-apk
           path: android/app/build/outputs/apk/debug/app-debug.apk
 
       - name: Rilis APK di Releases
+        if: steps.chk.outputs.ok == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           cp android/app/build/outputs/apk/debug/app-debug.apk RekapDana.apk
           gh release delete latest -y --cleanup-tag || true
           gh release create latest RekapDana.apk --title "Rekap Dana (build terbaru)" --notes "APK dari commit ${{ github.sha }}" --target "${{ github.sha }}"
-          
